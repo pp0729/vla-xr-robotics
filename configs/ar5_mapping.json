@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "purpose": "Temporary dual AR5 simulation operator mapping; no physical mounting or PICO direction calibration is implied",
+  "sdk_pose_order": "x y z qx qy qz qw",
+  "sdk_position_unit_assumption": "metres; the installed binary SDK does not independently document the controller coordinate convention",
+  "station_axes": "+X forward, +Y left, +Z up",
+  "station_from_sdk_fixed": [
+    [0, 0, -1],
+    [-1, 0, 0],
+    [0, 1, 0]
+  ],
+  "horizontal_correction_yaw_rad": 0.0,
+  "translation_gain_m_per_m": 0.5,
+  "rotation_gain_rad_per_rad": 1.0,
+  "left_controller_to_arm": "left",
+  "right_controller_to_arm": "right",
+  "base_world_xyz_m": {
+    "left": [0.0, 0.15, 0.05],
+    "right": [0.0, -0.15, 0.05]
+  },
+  "base_world_quat_wxyz": {
+    "left": [1.0, 0.0, 0.0, 0.0],
+    "right": [1.0, 0.0, 0.0, 0.0]
+  },
+  "flange_to_omni_base_xyz_m": [0.0, 0.0, 0.0],
+  "flange_to_omni_base_rpy_rad": [0.0, 0.0, 0.0],
+  "omni_base_to_tcp_xyz_m": [0.0, 0.0, 0.125],
+  "omni_base_to_tcp_rpy_rad": [0.0, 0.0, 0.0],
+  "tcp_frames": {
+    "left": "left_grasp_tcp",
+    "right": "right_grasp_tcp"
+  }
+}
