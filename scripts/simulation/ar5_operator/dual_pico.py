@@ -15,15 +15,22 @@ SIDES = ("left", "right")
 
 def read_pair(client, threshold):
     sample, window = read_sdk(client, threshold, sides=SIDES)
+    # Match the working single-hand reader. Face-button support is optional for
+    # a project-local XR client; the grip/pose/trigger still work without it.
+    get_button = getattr(client, "get_button_state_by_name", None)
+    coherent = window["before_ns"] == window["after_ns"]
+    extended = False
     for side, wrist_button, pose_button in (("left", "X", "Y"), ("right", "A", "B")):
         hand = sample[side]
         hand.update(lock_wrist=False, lock_pose=False)
-        if window["before_ns"] == window["after_ns"] and hand["grip"] > threshold:
-            hand["lock_wrist"] = bool(client.get_button_state_by_name(wrist_button))
-            hand["lock_pose"] = bool(client.get_button_state_by_name(pose_button))
-    end = int(client.get_timestamp_ns())
-    sample["timestamp_ns"] = end
-    window.update(after_ns=end, window_ns=end-window["before_ns"])
+        if get_button is not None and coherent and hand["grip"] > threshold:
+            hand["lock_wrist"] = bool(get_button(wrist_button))
+            hand["lock_pose"] = bool(get_button(pose_button))
+            extended = True
+    if extended:
+        end = int(client.get_timestamp_ns())
+        sample["timestamp_ns"] = end
+        window.update(after_ns=end, window_ns=end-window["before_ns"])
     return sample, window
 
 
@@ -42,7 +49,7 @@ def publish_pair(states, health, sample, bracket, began, now, threshold, max_age
         health.value += 1
 
 
-def receive_pair(states, health, done, reader_pid, threshold, max_age, client_factory, owner):
+def receive_pair(states, health, done, reader_pid, threshold, max_age, client_factory, owner, error_text):
     # No command socket is opened by the XR process.
     if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != owner:
         return
@@ -65,6 +72,10 @@ def receive_pair(states, health, done, reader_pid, threshold, max_age, client_fa
                             _invalidate(data, _INVALID)
                         health.value += 1
                 time.sleep(.004)
+    except Exception as exc:
+        message = f"{type(exc).__name__}: {exc}".encode("utf-8", "replace")
+        error_text.value = message[:len(error_text) - 1]
+        raise
     finally:
         done.value = True
 
@@ -91,18 +102,42 @@ class DualPicoSource:
     def __init__(self, ctx, threshold, max_age, client_factory=_open_xr_client):
         if not 0 < threshold < 1 or not 0 < max_age <= 1:
             raise ValueError("双手柄阈值或最大帧龄无效")
-        lock = ctx.Lock()
+        lock = ctx.RLock()
         self.states = [ctx.Value(_HandState, lock=lock) for _ in SIDES]
         for state in self.states:
             state.get_obj().gap = 1
         self.done = ctx.Value("b", False, lock=False)
+        self.error_text = ctx.RawArray(ctypes.c_char, 1024)
         health = ctx.Value("Q", 0, lock=False)
         pid = ctx.Value("i", 0, lock=False)
         self.endpoints = {side: DualEndpoint(state, health, self.done, pid, side, threshold, max_age)
                           for side, state in zip(SIDES, self.states)}
         self.process = ctx.Process(target=receive_pair, name="ar5-dual-pico", daemon=True,
                                    args=(self.states, health, self.done, pid, threshold,
-                                         max_age, client_factory, os.getpid()))
+                                         max_age, client_factory, os.getpid(), self.error_text))
+
+    def neutral_snapshot(self):
+        # One transaction for both hand stamps and the loss epoch. shared_packet
+        # takes the same reentrant lock and validates expiry, gaps and release.
+        lock = self.states[0].get_lock()
+        if not lock.acquire(timeout=.01):
+            return None
+        try:
+            packets = {side: endpoint.get() for side, endpoint in self.endpoints.items()}
+            if any(p is None for p in packets.values()):
+                return None
+            stamps = {packet[0]["timestamp_ns"] for packet in packets.values()}
+            if len(stamps) != 1:
+                return None
+            for side, (sample, _, _) in packets.items():
+                hand = sample[side]
+                if hand["grip"] > self.endpoints[side].threshold or hand["trigger"] > .02:
+                    return None
+            return self.endpoints["left"].last_health_epoch, packets
+        except PicoUnavailable:
+            return None
+        finally:
+            lock.release()
 
     def start(self):
         self.process.start()

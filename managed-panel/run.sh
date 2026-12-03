@@ -45,12 +45,22 @@ while true; do
         48|49)
             printf '\n双臂同时遥操。先保持两侧握把松开，等待双路回读。Ctrl+C 同时退出并返回面板。\n'
             trap ':' INT
+            ar5_pair_flags=(--empty-grippers-confirmed)
             if [[ "$ar5_status" == 49 ]]; then
-                "$ar5_launcher" --dual-hardware --arm-only
-            else
-                "$ar5_launcher" --dual-hardware --empty-grippers-confirmed
+                ar5_pair_flags=(--arm-only)
             fi
-            ar5_status=$?
+            # The registered project owns the paired supervisor. The desktop's
+            # legacy single-arm shim may point at an older project or CLI.
+            ar5_pair_root="${AR5_PANEL_PROJECT:-$(cat project-location)}"
+            ar5_pair_runner="$ar5_pair_root/scripts/simulation/run_ar5_teleop_bounded.sh"
+            if [[ -n "$ar5_pair_root" && -r "$ar5_pair_runner" ]]; then
+                AR5_PYTHON_BIN="$ar5_python" PYTHONPATH="$ar5_pair_root${PYTHONPATH:+:$PYTHONPATH}" \
+                    bash "$ar5_pair_runner" --dual-hardware "${ar5_pair_flags[@]}"
+                ar5_status=$?
+            else
+                printf '注册工程缺少双臂遥操入口 %s\n' "$ar5_pair_runner" >&2
+                ar5_status=2
+            fi
             trap - INT
             ;;
         46|47)

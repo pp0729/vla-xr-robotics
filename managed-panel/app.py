@@ -70,6 +70,7 @@ class ArmCommands:
         self.leaving = None
         self.dual_handoff = threading.Event()
         self.dual_arm_only = False
+        self.dual_ticket = None
 
     def prepare_dual(self, args):
         if (set(args) not in ({"confirmed"}, {"confirmed", "arm_only"})
@@ -82,21 +83,27 @@ class ArmCommands:
         ticket = secrets.token_hex(12)
         for arm in self.arms:
             arm.submit("dual_prepare", {"ticket": ticket})
-        deadline = time.monotonic() + 5
+        # The SDK owners independently acquire identity, live joint state,
+        # limits and direction. Only fresh matched tickets may authorize exit.
+        deadline = time.monotonic() + 20.
         while time.monotonic() < deadline:
             states = [arm.snapshot() for arm in self.arms]
             if all(s.get("dual_ticket") == ticket and not s.get("busy") for s in states):
                 fresh = dual_status(*states, arm_only=arm_only)
                 if not fresh["enabled"]:
                     raise RuntimeError(" ".join(fresh["reasons"]))
+                self.dual_ticket = ticket
                 self.dual_arm_only = arm_only
                 self.dual_handoff.set()
                 return
-            for s in states:
-                if not s.get("busy") and s.get("error") and s.get("dual_ticket") != ticket:
-                    raise RuntimeError(s["error"])
+            for label, s in zip(("左柜", "右柜"), states):
+                if not s.get("busy") and s.get("dual_ticket") != ticket:
+                    if s.get("error") or not s.get("connected"):
+                        raise RuntimeError(f"{label}复核失败：{s.get('error') or '连接已断开'}")
             time.sleep(.03)
-        raise RuntimeError("双臂现场状态复核超时，请查看两侧运行记录。")
+        waiting = [label for label, arm in zip(("左柜", "右柜"), self.arms)
+                   if arm.snapshot().get("dual_ticket") != ticket]
+        raise RuntimeError(f"双臂复核超时，未完成本次复核的控制柜：{'、'.join(waiting) or '正在结束复核'}。")
 
     def submit(self, action, args):
         is_right = action.startswith("right_")
@@ -267,7 +274,13 @@ def main():
             try:
                 control.close(terminal_handoff=code in (44, 47, 48, 49))
             finally:
-                right.close()
+                if code in (48, 49):
+                    right.close(dual_ticket=commands.dual_ticket)
+                else:
+                    right.close()
+    if code in (48, 49) and not right.clean_dual_shutdown:
+        print("右柜 SDK 未确认空闲并正常释放，已取消双臂接管。请核对控制柜。", file=sys.stderr, flush=True)
+        return 1
     if not control.clean_shutdown and not (code in (44, 45, 47) and control.right_handoff_safe()):
         print("左臂 SDK 未确认正常退出。请核对左柜后重启面板。", file=sys.stderr, flush=True)
         return 1

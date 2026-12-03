@@ -29,6 +29,25 @@ def serve(sdk_root, project, launcher, pipe, parent_pid):
         while True:
             name, args = pipe.recv()
             error = None
+            if name == "_close_pair":
+                # Native SDK access belongs to the controller thread. Check the
+                # ticket and perform its final read there, before releasing it.
+                state = ctrl.snapshot()
+                ticket = args["ticket"]
+                eligible = bool(ticket and state.get("dual_ticket") == ticket and state.get("connected")
+                                and state.get("ready") and not state.get("busy") and not ctrl.cancel.is_set())
+                released = False
+                original_retire = ctrl.disconnect_on_exit
+                if eligible:
+                    def retire_pair():
+                        nonlocal released
+                        ctrl.idle(automatic=True, power_on=True)
+                        original_retire()
+                        released = True
+                    ctrl.disconnect_on_exit = retire_pair
+                ctrl.close()
+                pipe.send(("pair_closed", bool(released and not ctrl.thread.is_alive() and ctrl.robot is None)))
+                return
             if name == "_close":
                 ctrl.close()
                 return
@@ -65,6 +84,8 @@ class RightSession:
         self._state = blank()
         self._requests = queue.Queue()
         self._closed = threading.Event()
+        self._closing_dual_ticket = None
+        self.clean_dual_shutdown = False
         self._thread = threading.Thread(target=self._run, name="right-arm-session", daemon=True)
         self._process = self._pipe = None
         self._deadline = None
@@ -122,20 +143,31 @@ class RightSession:
         self._opening = False
         if proc is None:
             return
+        closing_pair = graceful and self._closed.is_set() and self._closing_dual_ticket is not None
+        paired_ack = False
+        deadline = time.monotonic() + grace_seconds
         if graceful:
             try:
-                pipe.send(("_close", {}))
-            except OSError:
+                if closing_pair:
+                    pipe.send(("_close_pair", {"ticket": self._closing_dual_ticket}))
+                    if pipe.poll(max(0., deadline - time.monotonic())):
+                        paired_ack = pipe.recv() == ("pair_closed", True)
+                else:
+                    pipe.send(("_close", {}))
+            except (EOFError, OSError):
                 pass
         pipe.close()
-        proc.join(grace_seconds if graceful else .15)
-        if proc.is_alive():
+        proc.join(max(0., deadline - time.monotonic()) if graceful else .15)
+        forced = proc.is_alive()
+        if forced:
             proc.terminate()
             proc.join(.5)
         if proc.is_alive():
             proc.kill()
             proc.join(.5)
         if not proc.is_alive():
+            if closing_pair:
+                self.clean_dual_shutdown = bool(paired_ack and not forced and proc.exitcode == 0)
             proc.close()
 
     def _exchange(self, name, args):
@@ -242,8 +274,9 @@ class RightSession:
                 if not result.cancelled():
                     result.set_exception(RuntimeError("右臂面板已退出"))
 
-    def close(self):
+    def close(self, *, dual_ticket=None):
         with self._lock:
+            self._closing_dual_ticket = dual_ticket
             self._closed.set()
         if self._thread.is_alive():
             self._thread.join(14)
